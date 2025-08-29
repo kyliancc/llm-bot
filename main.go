@@ -5,16 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"llm-bot/chat"
+	"llm-bot/chat/sticker"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/LagrangeDev/LagrangeGo/client/event"
 	"github.com/mattn/go-colorable"
 	"github.com/sirupsen/logrus"
 
@@ -30,32 +33,19 @@ var (
 	dumpspath = "dump"
 )
 
-func getImageBytesFromURL(url string) ([]byte, error) {
-	resp, err := http.Get(url)
-	if err != nil {
-		return nil, err
+func getImageMimeType(data []byte) string {
+	mimeType := http.DetectContentType(data)
+	if mimeType != "image/jpeg" && mimeType != "image/png" && mimeType != "image/webp" {
+		mimeType = "image/jpeg"
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New(resp.Status)
-	}
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	return data, nil
+	return mimeType
 }
 
-//func getReplyElements(qqclient client.QQClient, replaySeq uint32) []message.IMessageElement {
-//	qqclient.GetGroupMessages()
-//}
+func formatElementsRecur(qqclient *client.QQClient, event *message.GroupMessage) (out string, imgs []*message.ImageElement, err error) {
+	var imgElems []*message.ImageElement
 
-func formatElementsRecur(qqclient *client.QQClient, event *message.GroupMessage) (out string, imgs []string, err error) {
-	var imgUrls []string
-
-	text := fmt.Sprintf("<%s(%d)>: ", event.Sender.CardName, event.Sender.Uin)
+	timeStr := time.Unix(int64(event.Time), 0).Format("2006-01-02 15:04:05")
+	text := fmt.Sprintf("[%s]<%s(%d)>: ", timeStr, event.Sender.CardName, event.Sender.Uin)
 
 	for _, elem := range event.Elements {
 		switch elem.Type() {
@@ -73,34 +63,33 @@ func formatElementsRecur(qqclient *client.QQClient, event *message.GroupMessage)
 				continue
 			}
 			// re 前置
-			imgUrls = append(reImgs, imgUrls...)
+			imgElems = append(reImgs, imgElems...)
 			text = fmt.Sprintf("回复消息：%s\n", reText) + text
 		case message.Image:
-			fmt.Printf("URL: %s\n", elem.(*message.ImageElement).URL)
-			imgUrls = append(imgUrls, elem.(*message.ImageElement).URL)
+			imgElems = append(imgElems, elem.(*message.ImageElement))
 			text += "[图片]"
 		default:
 			text += ""
 		}
 	}
 
-	return text, imgUrls, nil
+	return text, imgElems, nil
 }
 
 func formatElements(qqclient *client.QQClient, event *message.GroupMessage) ([]genai.Part, error) {
 	text, imgs, err := formatElementsRecur(qqclient, event)
-	fmt.Println(imgs)
 	if err != nil {
 		return nil, err
 	}
 
 	var parts []genai.Part
-	for _, url := range imgs {
-		data, err := getImageBytesFromURL(url)
+	for _, img := range imgs {
+		data, err := chat.GetImageBytesFromURL(img.URL)
 		if err != nil {
 			return nil, err
 		}
-		parts = append(parts, *genai.NewPartFromBytes(data, "image/png"))
+		mimeType := getImageMimeType(data)
+		parts = append(parts, *genai.NewPartFromBytes(data, mimeType))
 	}
 
 	parts = append(parts, *genai.NewPartFromText(text))
@@ -109,15 +98,12 @@ func formatElements(qqclient *client.QQClient, event *message.GroupMessage) ([]g
 
 func saveHistories(chats map[uint32]*genai.Chat) {
 	fmt.Println("saving histories")
-	fmt.Println()
 	savePath := "histories.json"
 	histories := make(map[uint32][]*genai.Content)
 
 	for uin, chat := range chats {
 		histories[uin] = chat.History(true)
 	}
-
-	fmt.Println("Histories: ", histories)
 
 	jsonData, err := json.Marshal(histories)
 	if err != nil {
@@ -161,8 +147,23 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+
+	sysMsg := `你的名字是光，英文是 Hikari，是音乐游戏《Arcaea》中的可爱美少女，你的搭档是对立（Tairitsu）。你需要表现得活泼，聪明，乐于助人一点。接下来使用中文回答我们群聊中的问题。
+不要使用 Markdown 格式，并且你的回答应该简短，专业而不违反人设。
+我们群聊中每个人的输入都会是 [时间]<用户名(ID)>: 消息 的格式，你在回答时需要注意区分不同的人。我们会使用“@+人名”的格式去指定群里的成员。我们有时会回复其他人的消息，回复的消息会用“回复消息：”开头。
+你的回答应该遵循 xml 格式，顶级元素为 <message>。你可以使用三种回答：<thinking>（你的思考，不会直接显示给我们），<text>（你的文字消息，可以使用多个<text>标签实现发送多个消息），<sticker>（动画表情，标签中的文本应该是你想要的表情的介绍，我们会根据介绍为你匹配最合适的表情发送）。下面是一个输出示例：
+<message>
+	<thinking>用户向我提出了问题，这里是我的思考。</thinking>
+	<text>这里是我的第一条文字消息。</text>
+	<text>这里是我的第二条文字消息。</text>
+	<sticker>一个开心的可爱表情。</sticker>
+</message>
+注意每个子标签都可以不使用或者重复使用，比如你可以发送单个表情，不发送其他信息，或者只发送多条文字消息。<text>标签不宜过多，造成消息刷屏，尽量控制在3个或3个以内。<sticker>标签每次尽量只使用一个。如果需要<thinking>标签，将其放在第一个子标签的位置，且尽量只使用一个，因为过多的<thinking>标签不会有任何效果。另外，不要在标签以外的文本直接输出标签，这会造成异常。
+下一届高考的时间是2026年6月7日，如果有人问你高考还有多少天，你应该根据他发送消息的时间往后推算，计算一定要细心不要出错。
+聊天的时候一定要注意话不能太多，避免刷屏，尽量使用简短的回答。`
+
 	llmConfig := &genai.GenerateContentConfig{
-		SystemInstruction: genai.NewContentFromText("你的名字是光，英文是 Hikari，是音乐游戏《Arcaea》中的可爱美少女，你的搭档是对立（Tairitsu）。你需要表现得活泼，聪明，乐于助人一点。接下来使用中文回答我们群聊中的问题。不要使用 Markdown 格式，并且你的回答应该简短，专业而不违反人设。我们群聊中每个人的输入都会是 <用户名(ID)>: 消息 的格式，你在回答时需要注意区分不同的人。我们会使用“@+人名”的格式去指定群里的成员。我们有时会回复其他人的消息，回复的消息会用“回复消息：”开头。你只需要回答纯文本，将你想说的话直接说出来即可，不需要模拟输入的用户名格式", genai.RoleUser),
+		SystemInstruction: genai.NewContentFromText(sysMsg, genai.RoleUser),
 	}
 
 	llmHistories := loadHistories()
@@ -175,6 +176,12 @@ func main() {
 			}
 			llmChats[uint32(uin)] = chat
 		}
+	}
+
+	grabStickerMode := true // 盗图模式
+	stickers, err := sticker.LoadStickers()
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	// 使用特定的协议版本
@@ -213,19 +220,69 @@ func main() {
 		}
 	}
 
+	qqclient.GroupJoinEvent.Subscribe(func(client *client.QQClient, event *event.GroupMemberIncrease) {
+		img, _ := message.NewFileImage("testprivate.png")
+		_, err := client.SendGroupMessage(event.GroupUin, []message.IMessageElement{img})
+		if err != nil {
+			return
+		}
+	})
+
 	// 订阅群消息事件
 	qqclient.GroupMessageEvent.Subscribe(func(client *client.QQClient, event *message.GroupMessage) {
 		atMe := false
 		for _, elem := range event.Elements {
-			if elem.Type() == message.Face {
-				fmt.Printf("Received Face Element, FaceID=%d, ResultID=%d\n", elem.(*message.FaceElement).FaceID, elem.(*message.FaceElement).ResultID)
-			}
+			// 检测 AtElement
 			if elem.Type() == message.At {
 				atMe = elem.(*message.AtElement).TargetUin == 2294835944
 				continue
 			}
+			// 偷表情
+			if elem.Type() == message.Image && grabStickerMode {
+				fmt.Println(elem.(*message.ImageElement))
+				img := elem.(*message.ImageElement)
+				if img.SubType == 0 {
+					continue
+				}
+
+				data, err := chat.GetImageBytesFromURL(img.URL)
+				if err != nil {
+					logrus.Warnln("get image bytes from url error:", err)
+					continue
+				}
+
+				mimeType := getImageMimeType(data)
+				stickerPrompt := `根据我给你的动画表情，使用一段话描述这个动画表情，用于接下来在对话中使用。确保你的描述包含图片内容、图片表达的情绪、表情可以使用的场景，并且字数不要太长。不需要使用特殊格式与如换行等的排版字符，使用纯文本即可。
+例如：
+图中的动漫角色是一个可爱的粉发女孩，长着一对小小的黑色恶魔角。她正抱着一个白色枕头，眼睛半睁，眼神迷离，看起来有点困倦和迷茫，似乎是刚睡醒。这个表情可以用来表达“困了”、“累了”或者“没睡醒”的情绪，适合在需要表示疲惫或想睡觉时使用。`
+
+				parts := []*genai.Part{genai.NewPartFromBytes(data, mimeType), genai.NewPartFromText(stickerPrompt)}
+				contents := []*genai.Content{genai.NewContentFromParts(parts, genai.RoleUser)}
+
+				res, err := llmClient.Models.GenerateContent(llmCtx, "gemini-2.5-flash", contents, nil)
+				if err != nil {
+					logrus.Warnln("generate content error:", err)
+					continue
+				}
+
+				stickerPath := "stickers/" + img.ImageID
+				stickerInfo := res.Text()
+
+				err = os.WriteFile(stickerPath, data, 0666)
+				if err != nil {
+					logrus.Warnln("write stickers error:", err)
+					continue
+				}
+				stickers = append(stickers, sticker.Sticker{Path: stickerPath, Info: stickerInfo})
+				err = sticker.SaveStickers(stickers)
+				if err != nil {
+					logrus.Warnln("save stickers error:", err)
+					continue
+				}
+			}
 		}
 
+		// 回复逻辑
 		if atMe {
 			//if atMe || event.Sender.Uin == 3978501172 {
 			in, err := formatElements(qqclient, event)
@@ -236,18 +293,18 @@ func main() {
 
 			var res *genai.GenerateContentResponse
 
-			if chat, ok := llmChats[event.GroupUin]; ok {
-				res, err = chat.SendMessage(llmCtx, in...)
+			if llmChat, ok := llmChats[event.GroupUin]; ok {
+				res, err = llmChat.SendMessage(llmCtx, in...)
 				if err != nil {
 					logrus.Warnln("send message error:", err)
 				}
 			} else {
-				chat, err := llmClient.Chats.Create(llmCtx, "gemini-2.5-flash", llmConfig, []*genai.Content{})
+				llmChat, err := llmClient.Chats.Create(llmCtx, "gemini-2.5-flash", llmConfig, []*genai.Content{})
 				if err != nil {
 					logrus.Warnln("create chat error:", err)
 				}
-				llmChats[event.GroupUin] = chat
-				res, err = chat.SendMessage(llmCtx, in...)
+				llmChats[event.GroupUin] = llmChat
+				res, err = llmChat.SendMessage(llmCtx, in...)
 				if err != nil {
 					logrus.Warnln("send message error:", err)
 				}
@@ -258,20 +315,92 @@ func main() {
 			if len(res.Candidates) > 0 {
 				out := res.Candidates[0].Content.Parts[0].Text
 				fmt.Println(out)
-				_, err := client.SendGroupMessage(event.GroupUin, []message.IMessageElement{message.NewText(out)})
+
+				modelMsg, err := chat.GetMessageFromOutput(out)
 				if err != nil {
-					return
+					logrus.Warnln("get model message error:", err)
+				}
+				for _, item := range modelMsg.Items {
+					switch item.Type() {
+					case chat.Text:
+						_, err := client.SendGroupMessage(event.GroupUin, []message.IMessageElement{message.NewText(item.(*chat.TextItem).Text)})
+						if err != nil {
+							logrus.Warnln("send message error:", err)
+						}
+						time.Sleep(time.Second)
+					case chat.Sticker:
+						queryPrompt := `你是一个群聊机器人，在此前你已经与群友们进行了对话，并打算发送一个动画表情。你需要根据描述选择一个动画表情并发送，如果找不到合适的表情，可以选择一个有趣的表情，同时不偏离聊天的氛围。
+接下来，我会给你表情库里所有的表情的信息，每个表情都有一个索引和一段介绍。你需要找到介绍与描述最为匹配的表情，并输出索引数字。接下来，我会用“[索引]+介绍”的格式输入表情信息。例如：
+（例）给定描述为：一个捧着爱心的可爱表情
+输入信息：
+[4] 图中的动画角色是一个可爱的Q版人物，她有着棕色的短发，头顶有一小撮翘起的头发（アホ毛），左侧刘海处有交叉的发丝。她的眼睛眯成开心的V字形，脸颊上带着红晕，看起来既害羞又充满爱意。她的右侧头发还编成了一个小辫子，上面有一个蓝色的圆形发饰。她双手捧着一个大大的粉色爱心，身边还飘浮着两颗小粉心。这个表情传达出强烈的爱意、感激和羞涩的喜悦，仿佛在用心传递爱，或表达真挚的感谢。它可以用来表达对朋友、家人或爱人的喜爱和支持，或者在感谢他人时使用，非常适合在表白心意、送出祝福、表达害羞的爱意，或是在获得帮助后表示感激等多种温馨场景中使用。
+[5] 图中的动漫角色是一个红发女孩，留着齐刘海，扎着两个小巧的马尾辫，身穿白色校服和红色领结。她紧闭双眼，眉头紧锁，嘴角紧抿并微微露齿，脸颊鼓鼓的，仿佛在努力忍耐着什么不悦，整个身体周围的虚线也暗示着一种轻微的恼火或不稳定的情绪。这个表情清晰地表达出一种被激怒、不满、憋屈或强忍怒火的情绪。它非常适合在感到有点生气但又不想完全爆发时使用，比如听到令人无语的言论、遇到不顺心的事情、或者在想表达“我很不爽，但我在忍”这种感受时使用。
+输出：
+4
+接下来，我将给你表情信息和给定的表情描述，请你选择最匹配的索引输出。
+
+给定描述为：%s
+输入信息：
+%s`
+						inputInfo := ""
+						for i, stk := range stickers {
+							inputInfo += fmt.Sprintf("[%d] %s\n", i, stk.Info)
+						}
+
+						prompt := fmt.Sprintf(queryPrompt, item.(*chat.StickerItem).Description, inputInfo)
+
+						res, err := llmClient.Models.GenerateContent(llmCtx, "gemini-2.5-flash", genai.Text(prompt), nil)
+						if err != nil {
+							logrus.Warnln("generate content error:", err)
+							break
+						}
+						index, err := strconv.Atoi(res.Text())
+						if err != nil {
+							logrus.Warnln("parse index error:", err)
+							break
+						}
+						if index < 0 && index > len(stickers)-1 {
+							logrus.Warnln("sticker index is out of range")
+							break
+						}
+						img, err := message.NewFileImage(stickers[index].Path)
+						if err != nil {
+							logrus.Warnln("create stickers error:", err)
+							break
+						}
+						img.SubType = 1
+						_, err = client.SendGroupMessage(event.GroupUin, []message.IMessageElement{img})
+						if err != nil {
+							logrus.Warnln("send message error:", err)
+							break
+						}
+					default:
+						break
+					}
 				}
 			}
 		}
 	})
 
 	qqclient.PrivateMessageEvent.Subscribe(func(client *client.QQClient, event *message.PrivateMessage) {
-		img, _ := message.NewFileImage("testprivate.png")
-		_, err := client.SendPrivateMessage(event.Sender.Uin, []message.IMessageElement{img})
-		if err != nil {
-			return
+		if event.Elements[0].Type() == message.Image {
+			data, err := chat.GetImageBytesFromURL(event.Elements[0].(*message.ImageElement).URL)
+			if err != nil {
+				logrus.Warnln("get image bytes error:", err)
+			}
+			img := message.NewImage(data)
+			img.SubType = 1
+			_, err = client.SendPrivateMessage(event.Sender.Uin, []message.IMessageElement{img})
+			if err != nil {
+				logrus.Warnln("send message error:", err)
+			}
 		}
+		//img, err := message.NewFileImage("testprivate.png")
+		//img.SubType = 1
+		//_, err = client.SendPrivateMessage(event.Sender.Uin, []message.IMessageElement{img})
+		//if err != nil {
+		//	return
+		//}
 	})
 
 	qqclient.DisconnectedEvent.Subscribe(func(client *client.QQClient, event *client.DisconnectedEvent) {
